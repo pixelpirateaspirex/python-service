@@ -1,6 +1,7 @@
 import os
 import pickle
 import glob
+import gdown
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import numpy as np
@@ -8,7 +9,31 @@ import numpy as np
 app = Flask(__name__)
 CORS(app)
 
-# ── Auto-registry: loads every .pkl in models/ at startup ──
+# ── Paste your Google Drive file IDs here ──
+DRIVE_MODELS = {
+    "movie_model.pkl":     "1MZ4DOAI2cXwb_KZlbu0A1wipoIv55FZu",
+    "song_model.pkl":      "1wELhARWLR_JapKEAXFVKtGlUtGCRL_2A",
+    "game_model.pkl":      "1gIKKbOtiYfV7L8L-UsvBOLk98Z6bQb-J",
+    "audiobook_model.pkl": "1Ku233YZKiyX4sB3bwUhwdQ3zKQwze-lw",
+}
+
+def download_models():
+    os.makedirs("models", exist_ok=True)
+    for filename, file_id in DRIVE_MODELS.items():
+        path = os.path.join("models", filename)
+        if not os.path.exists(path):
+            print(f"Downloading {filename}...")
+            gdown.download(
+                f"https://drive.google.com/uc?id={file_id}",
+                path,
+                quiet=False
+            )
+        else:
+            print(f"Already exists: {filename}")
+
+download_models()  # runs at startup
+
+# ── your existing load_models() stays exactly the same ──
 MODELS = {}
 
 def load_models():
@@ -19,7 +44,7 @@ def load_models():
         model_type = model.get("type")
         if model_type:
             MODELS[model_type] = model
-            print(f"Loaded: {model_type} ({os.path.basename(path)})")
+            print(f"Loaded: {model_type}")
     print(f"Registry ready: {list(MODELS.keys())}")
 
 load_models()
