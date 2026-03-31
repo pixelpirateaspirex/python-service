@@ -17,51 +17,40 @@ DRIVE_MODELS = {
     "audiobook_model.pkl": "1Ku233YZKiyX4sB3bwUhwdQ3zKQwze-lw",
 }
 
-def download_models():
-    os.makedirs("models", exist_ok=True)
-    for filename, file_id in DRIVE_MODELS.items():
-        path = os.path.join("models", filename)
-        if not os.path.exists(path):
-            print(f"Downloading {filename}...")
-            gdown.download(
-                f"https://drive.google.com/uc?id={file_id}",
-                path,
-                quiet=False
-            )
-        else:
-            print(f"Already exists: {filename}")
-
-download_models()  # runs at startup
-
-# ── your existing load_models() stays exactly the same ──
+# ── Lazy loader — only loads a model when first requested ──
 MODELS = {}
 
-def load_models():
-    pkl_files = glob.glob(os.path.join("models", "*.pkl"))
-    for path in pkl_files:
+def get_model(model_type):
+    if model_type not in MODELS:
+        path = os.path.join("models", f"{model_type}_model.pkl")
+        if not os.path.exists(path):
+            file_id = DRIVE_MODELS.get(f"{model_type}_model.pkl")
+            if file_id:
+                print(f"Downloading {model_type} model...")
+                os.makedirs("models", exist_ok=True)
+                gdown.download(
+                    f"https://drive.google.com/uc?id={file_id}",
+                    path, quiet=False
+                )
         with open(path, "rb") as f:
-            model = pickle.load(f)
-        model_type = model.get("type")
-        if model_type:
-            MODELS[model_type] = model
-            print(f"Loaded: {model_type}")
-    print(f"Registry ready: {list(MODELS.keys())}")
-
-load_models()
+            MODELS[model_type] = pickle.load(f)
+        print(f"Loaded: {model_type}")
+    return MODELS[model_type]
 
 # ── Health check ──
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "models": list(MODELS.keys())})
+    return jsonify({"status": "ok"})
 
-# ── Genre/tag-based recommendations (React app calls this) ──
+# ── Genre/tag-based recommendations ──
 @app.route("/recommend/<model_type>", methods=["POST"])
 def recommend(model_type):
-    if model_type not in MODELS:
+    valid = ["movies", "songs", "games", "audiobooks"]
+    if model_type not in valid:
         return jsonify({"error": f"Model '{model_type}' not found",
-                        "available": list(MODELS.keys())}), 404
+                        "available": valid}), 404
 
-    model = MODELS[model_type]
+    model = get_model(model_type)   # ← lazy load here
     body  = request.get_json()
     n     = body.get("n", 20)
 
@@ -70,31 +59,20 @@ def recommend(model_type):
     rating_col = model["rating_col"]
     disp_cols  = model["display_cols"]
 
-    # ── audiobooks use filter dict ──
     if model_type == "audiobooks":
-        filters = body.get("filters", {})
+        filters  = body.get("filters", {})
         filtered = df.copy()
-
         if filters.get("duration"):
-            filtered = filtered[
-                filtered["duration_bucket"].isin(filters["duration"])
-            ]
+            filtered = filtered[filtered["duration_bucket"].isin(filters["duration"])]
         if filters.get("price_tier"):
-            filtered = filtered[
-                filtered["price_tier"].isin(filters["price_tier"])
-            ]
+            filtered = filtered[filtered["price_tier"].isin(filters["price_tier"])]
         if filters.get("language"):
-            filtered = filtered[
-                filtered["language"].isin(filters["language"])
-            ]
-
+            filtered = filtered[filtered["language"].isin(filters["language"])]
         if filtered.empty:
             return jsonify({"recommendations": []})
-
         top = filtered.sort_values(rating_col, ascending=False).head(n)
         return jsonify({"recommendations": top[disp_cols].to_dict("records")})
 
-    # ── movies, songs, games use genre list ──
     genres = body.get("genres", [])
     if not genres:
         return jsonify({"error": "genres array is required"}), 400
@@ -103,8 +81,7 @@ def recommend(model_type):
 
     def tag_match(val):
         if isinstance(val, (set, list)):
-            return any(g in " ".join(str(v) for v in val).lower()
-                       for g in genres_lower)
+            return any(g in " ".join(str(v) for v in val).lower() for g in genres_lower)
         return any(g in str(val).lower() for g in genres_lower)
 
     mask     = df[tag_col].apply(tag_match)
@@ -113,25 +90,22 @@ def recommend(model_type):
     if filtered.empty:
         return jsonify({"recommendations": []})
 
-    top = filtered.sort_values(rating_col, ascending=False).head(n)
-
-    # convert sets to lists so JSON can serialize
+    top    = filtered.sort_values(rating_col, ascending=False).head(n)
     result = top[disp_cols].copy()
     for col in result.columns:
-        result[col] = result[col].apply(
-            lambda x: list(x) if isinstance(x, set) else x
-        )
+        result[col] = result[col].apply(lambda x: list(x) if isinstance(x, set) else x)
 
     return jsonify({"recommendations": result.to_dict("records")})
 
 
-# ── Content-based: similar items given a title ──
+# ── Content-based: similar items ──
 @app.route("/similar/<model_type>", methods=["POST"])
 def similar(model_type):
-    if model_type not in MODELS:
+    valid = ["movies", "songs", "games", "audiobooks"]
+    if model_type not in valid:
         return jsonify({"error": f"Model '{model_type}' not found"}), 404
 
-    model  = MODELS[model_type]
+    model  = get_model(model_type)   # ← lazy load here
     body   = request.get_json()
     title  = body.get("title", "")
     n      = body.get("n", 10)
@@ -141,10 +115,7 @@ def similar(model_type):
     id_col  = model["id_col"]
 
     title_lower = title.lower().strip()
-
-    # handle both string and lowercase indices
     if title_lower not in indices.index:
-        # try case-insensitive match
         match = df[df[id_col].str.lower() == title_lower]
         if match.empty:
             return jsonify({"error": f"'{title}' not found"}), 404
@@ -152,7 +123,6 @@ def similar(model_type):
     else:
         idx = indices[title_lower]
 
-    # audiobooks use reduced_matrix_norm
     if model_type == "audiobooks":
         from sklearn.metrics.pairwise import cosine_similarity
         matrix = model["reduced_matrix_norm"]
@@ -162,15 +132,12 @@ def similar(model_type):
         cosine_sim = model["cosine_sim"]
         scores = cosine_sim[idx]
 
-    scores[idx] = -1  # exclude self
-    top_idx = scores.argsort()[::-1][:n]
-
+    scores[idx] = -1
+    top_idx   = scores.argsort()[::-1][:n]
     disp_cols = model["display_cols"]
     result    = df.iloc[top_idx][disp_cols].copy()
     for col in result.columns:
-        result[col] = result[col].apply(
-            lambda x: list(x) if isinstance(x, set) else x
-        )
+        result[col] = result[col].apply(lambda x: list(x) if isinstance(x, set) else x)
 
     return jsonify({"similar": result.to_dict("records")})
 
