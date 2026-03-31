@@ -1,15 +1,13 @@
 import os
 import pickle
-import glob
 import gdown
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import numpy as np
 
 app = Flask(__name__)
 CORS(app)
 
-# ── Paste your Google Drive file IDs here ──
+# ── Google Drive file IDs ──
 DRIVE_MODELS = {
     "movie_model.pkl":     "1MZ4DOAI2cXwb_KZlbu0A1wipoIv55FZu",
     "song_model.pkl":      "1wELhARWLR_JapKEAXFVKtGlUtGCRL_2A",
@@ -17,30 +15,40 @@ DRIVE_MODELS = {
     "audiobook_model.pkl": "1Ku233YZKiyX4sB3bwUhwdQ3zKQwze-lw",
 }
 
-# ── Lazy loader — only loads a model when first requested ──
 MODELS = {}
 
-def get_model(model_type):
-    if model_type not in MODELS:
-        path = os.path.join("models", f"{model_type}_model.pkl")
-        if not os.path.exists(path):
-            file_id = DRIVE_MODELS.get(f"{model_type}_model.pkl")
-            if file_id:
-                print(f"Downloading {model_type} model...")
-                os.makedirs("models", exist_ok=True)
-                gdown.download(
-                    f"https://drive.google.com/uc?id={file_id}",
-                    path, quiet=False
-                )
-        with open(path, "rb") as f:
-            MODELS[model_type] = pickle.load(f)
-        print(f"Loaded: {model_type}")
-    return MODELS[model_type]
+def download_and_load(model_type):
+    """Download model from Drive if missing, then load it into MODELS."""
+    path = os.path.join("models", f"{model_type}_model.pkl")
+    if not os.path.exists(path):
+        file_id = DRIVE_MODELS.get(f"{model_type}_model.pkl")
+        if not file_id:
+            raise RuntimeError(f"No Drive ID configured for {model_type}")
+        print(f"[startup] Downloading {model_type} model from Google Drive...")
+        os.makedirs("models", exist_ok=True)
+        gdown.download(
+            f"https://drive.google.com/uc?id={file_id}",
+            path, quiet=False
+        )
+    print(f"[startup] Loading {model_type} model...")
+    with open(path, "rb") as f:
+        MODELS[model_type] = pickle.load(f)
+    print(f"[startup] {model_type} model ready.")
+
+# ✅ FIX: Load ALL models at startup, not lazily on first request.
+# This prevents the 12-15s timeout that occurs when a cold-start download
+# happens mid-request. Render will show download logs during deploy/start.
+for model_type in ["movies", "songs", "games", "audiobooks"]:
+    try:
+        download_and_load(model_type)
+    except Exception as e:
+        print(f"[startup] WARNING: Could not load {model_type} model: {e}")
 
 # ── Health check ──
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok"})
+    loaded = list(MODELS.keys())
+    return jsonify({"status": "ok", "models_loaded": loaded})
 
 # ── Genre/tag-based recommendations ──
 @app.route("/recommend/<model_type>", methods=["POST"])
@@ -50,7 +58,10 @@ def recommend(model_type):
         return jsonify({"error": f"Model '{model_type}' not found",
                         "available": valid}), 404
 
-    model = get_model(model_type)   # ← lazy load here
+    if model_type not in MODELS:
+        return jsonify({"error": f"{model_type} model failed to load at startup."}), 503
+
+    model = MODELS[model_type]
     body  = request.get_json()
     n     = body.get("n", 20)
 
@@ -105,7 +116,10 @@ def similar(model_type):
     if model_type not in valid:
         return jsonify({"error": f"Model '{model_type}' not found"}), 404
 
-    model  = get_model(model_type)   # ← lazy load here
+    if model_type not in MODELS:
+        return jsonify({"error": f"{model_type} model failed to load at startup."}), 503
+
+    model  = MODELS[model_type]
     body   = request.get_json()
     title  = body.get("title", "")
     n      = body.get("n", 10)
